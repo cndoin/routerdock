@@ -18,6 +18,8 @@ SCENARIOS = (
     "save-failure", "serial", "http", "invalid-request-types",
     "trailing-request", "embedded-nul", "retain", "explicit-open",
     "invalid-http", "null-credential", "invalid-open",
+    "scan-start-failure", "scan-async-failure", "scan-timeout",
+    "scan-empty-success", "scan-retry", "scan-stale-results",
 )
 
 

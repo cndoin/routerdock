@@ -19,6 +19,7 @@ bool apActive=false, mdnsStarted=false;
 uint32_t apStarted=0, restartAt=0, retryAt=0, bootAt=0, scanAt=0;
 bool scanRequested=false, scanReady=false;
 String scanResult="[]";
+const char* scanError=nullptr;
 String randomHex(int bytes){String s;for(int i=0;i<bytes;i++){char b[3];snprintf(b,sizeof b,"%02x",(unsigned)(esp_random()&255));s+=b;}return s;}
 void headers(){server.sendHeader("Cache-Control","no-store");server.sendHeader("X-Content-Type-Options","nosniff");server.sendHeader("X-Frame-Options","DENY");server.sendHeader("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'; connect-src 'self'");}
 void sendJSON(int status,JsonDocument& doc){String s;serializeJson(doc,s);headers();server.send(status,"application/json",s);}
@@ -122,12 +123,34 @@ bool update(JsonDocument& j,String& reason){
  // Password changes take effect after the scheduled reboot.
  return true;
 }
+void scanFailed(const char* reason){
+ // Clear the published result and library cache, not a claim that the
+ // hardware scan was cancelled. A later request may retry.
+ scanRequested=false;scanReady=false;scanResult="[]";scanError=reason;WiFi.scanDelete();
+}
 void routes(){
  const char* names[]={"X-CSRF-Token"};server.collectHeaders(names,1);
  server.on("/",HTTP_GET,[]{if(!auth())return;headers();server.send_P(200,"text/html; charset=utf-8",PORTAL_HTML);});
  server.on("/api/status",HTTP_GET,[]{if(!auth())return;DeviceConfig c=configSnapshot();JsonDocument j;j["name"]="RouterDock";j["version"]="0.1.0";j["hostname"]=hostname;j["connected"]=WiFi.status()==WL_CONNECTED;j["ip"]=WiFi.localIP().toString();j["rssi"]=WiFi.RSSI();j["heap"]=ESP.getFreeHeap();j["uptime"]=millis()/1000;j["portal"]=apActive;j["ssid"]=c.ssid;j["routerHost"]=c.routerHost;j["routerPort"]=c.routerPort;j["tokenConfigured"]=!c.routerToken.isEmpty();j["passwordConfigured"]=!c.wifiPassword.isEmpty();j["refreshMs"]=c.refreshMs;j["brightness"]=c.brightness;j["csrf"]=csrf;sendJSON(200,j);});
- server.on("/api/scan",HTTP_POST,[]{if(!auth(true))return;if(!scanRequested){scanRequested=true;scanReady=false;WiFi.scanDelete();WiFi.scanNetworks(true,false);scanAt=millis();}JsonDocument j;j["ok"]=true;sendJSON(202,j);});
- server.on("/api/scan",HTTP_GET,[]{if(!auth())return;headers();server.send(200,"application/json",String("{\"running\":")+(scanRequested?"true":"false")+",\"ready\":"+(scanReady?"true":"false")+",\"networks\":"+scanResult+"}");});
+ server.on("/api/scan",HTTP_POST,[]{
+  if(!auth(true))return;
+  if(!scanRequested){
+   // Do not publish cached networks as results of a new scan.
+   scanReady=false;scanResult="[]";scanError=nullptr;WiFi.scanDelete();
+   int started=WiFi.scanNetworks(true,false);
+   if(started<0&&started!=WIFI_SCAN_RUNNING){scanFailed("Could not start Wi-Fi scan. Retry.");error(503,scanError);return;}
+   scanRequested=true;scanAt=millis();
+  }
+  JsonDocument j;j["ok"]=true;sendJSON(202,j);
+ });
+ server.on("/api/scan",HTTP_GET,[]{
+  if(!auth())return;
+  if(scanError){
+   JsonDocument j;j["ok"]=false;j["running"]=false;j["ready"]=false;
+   j["networks"].to<JsonArray>();j["error"]=scanError;sendJSON(200,j);return;
+  }
+  headers();server.send(200,"application/json",String("{\"running\":")+(scanRequested?"true":"false")+",\"ready\":"+(scanReady?"true":"false")+",\"networks\":"+scanResult+"}");
+ });
  server.on("/api/config",HTTP_POST,[]{if(!auth(true))return;String body=server.arg("plain");if(body.length()>2048){error(413,"Settings too large.");return;}JsonDocument j;if(!parseConfig(j,body)){error(400,"Invalid JSON.");return;}String why;if(!update(j,why)){error(400,why.c_str());return;}JsonDocument out;out["ok"]=true;out["message"]="Saved. Restarting in one second.";sendJSON(200,out);restartAt=millis()+1200;});
  server.on("/api/reboot",HTTP_POST,[]{if(!auth(true))return;JsonDocument j;j["ok"]=true;sendJSON(200,j);restartAt=millis()+1200;});
  server.onNotFound([]{headers();server.send(404,"text/plain","Not found");});server.begin();
@@ -162,7 +185,7 @@ bool configSerialProvision(const String& raw){JsonDocument j;String why;if(!pars
 void configLoop(){
  server.handleClient();if(apActive)dns.processNextRequest();
  if(restartAt&&(int32_t)(millis()-restartAt)>=0)ESP.restart();
- if(scanRequested){int n=WiFi.scanComplete();if(n>=0){JsonDocument j;JsonArray a=j.to<JsonArray>();for(int i=0;i<n&&a.size()<24;i++){String name=WiFi.SSID(i);if(name.isEmpty())continue;bool duplicate=false;for(JsonVariant v:a)if(v["ssid"].as<String>()==name)duplicate=true;if(duplicate)continue;JsonObject o=a.add<JsonObject>();o["ssid"]=name;o["rssi"]=WiFi.RSSI(i);o["open"]=WiFi.encryptionType(i)==WIFI_AUTH_OPEN;o["channel"]=WiFi.channel(i);}scanResult="";serializeJson(j,scanResult);WiFi.scanDelete();scanRequested=false;scanReady=true;}else if(n==WIFI_SCAN_FAILED||millis()-scanAt>20000){scanRequested=false;scanReady=true;scanResult="[]";}}
+ if(scanRequested){int n=WiFi.scanComplete();if(n>=0){JsonDocument j;JsonArray a=j.to<JsonArray>();for(int i=0;i<n&&a.size()<24;i++){String name=WiFi.SSID(i);if(name.isEmpty())continue;bool duplicate=false;for(JsonVariant v:a)if(v["ssid"].as<String>()==name)duplicate=true;if(duplicate)continue;JsonObject o=a.add<JsonObject>();o["ssid"]=name;o["rssi"]=WiFi.RSSI(i);o["open"]=WiFi.encryptionType(i)==WIFI_AUTH_OPEN;o["channel"]=WiFi.channel(i);}scanResult="";serializeJson(j,scanResult);WiFi.scanDelete();scanRequested=false;scanReady=true;scanError=nullptr;}else if(n!=WIFI_SCAN_RUNNING){scanFailed("Wi-Fi scan failed. Retry.");}else if(millis()-scanAt>20000){scanFailed("Wi-Fi scan timed out. Retry.");}}
  bool online=WiFi.status()==WL_CONNECTED;
  if(online&&!mdnsStarted)mdnsStarted=MDNS.begin(hostname.c_str());
  if(!online&&millis()-bootAt>45000&&!apActive)configStartPortal();

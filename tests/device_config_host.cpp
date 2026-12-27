@@ -21,6 +21,28 @@ static void expectRecovery(){
  require(fake::beginCalls==0 && fake::apCalls==1 && configPortalActive(),"invalid record must use setup portal rather than partial Wi-Fi");
  require(fake::recordWrites==0,"boot recovery must not overwrite stored record");
 }
+static String sessionToken(WebServer* server){
+ server->dispatch("/api/status",HTTP_GET);
+ JsonDocument status;
+ require(!deserializeJson(status,server->response)&&status["csrf"].is<const char*>(),"status response invalid");
+ return status["csrf"].as<String>();
+}
+static JsonDocument pollScan(WebServer* server){
+ server->dispatch("/api/scan",HTTP_GET);
+ JsonDocument result;
+ require(server->status==200&&!deserializeJson(result,server->response),"invalid scan state response");
+ return result;
+}
+static void expectScanError(WebServer* server,const char* detail){
+ auto result=pollScan(server);
+ if(result["ok"]!=false||result["ready"]!=false||result["running"]!=false||
+    !result["networks"].is<JsonArray>()||result["networks"].size()!=0)
+  std::cerr<<"Scan failure actually returned: "<<server->response.c_str()<<'\n';
+ require(result["ok"]==false&&result["ready"]==false&&result["running"]==false,"failed scan reported successful/ready");
+ require(result["networks"].is<JsonArray>()&&result["networks"].size()==0,"failed scan exposed cached results");
+ require(result["error"].is<const char*>()&&std::string(result["error"].as<const char*>()).find(detail)!=std::string::npos,
+         "failure reason missing");
+}
 int main(int argc,char** argv){
  require(argc==2,"scenario required");
  std::string scenario=argv[1];
@@ -135,6 +157,47 @@ int main(int argc,char** argv){
    String raw;serializeJson(req,raw);
    require(!configSerialProvision(raw),"wrong-typed openNetwork silently accepted");
    require(fake::recordWrites==0 && fake::nvs["record"]==validRecord,"invalid request changed NVS");
+ }else if(scenario=="scan-start-failure"){
+   configBegin();auto* server=WebServer::instance;auto csrf=sessionToken(server);
+   fake::scanStartStatus=WIFI_SCAN_FAILED;server->dispatch("/api/scan",HTTP_POST,"{}",csrf);
+   JsonDocument result;require(!deserializeJson(result,server->response),"invalid scan ack JSON");
+   if(server->status!=503||result["ok"]!=false)std::cerr<<"Start failure actually returned: "<<server->status<<" "<<server->response.c_str()<<'\n';
+   require(server->status==503&&result["ok"]==false,"failed scan start acknowledged as accepted");
+   expectScanError(server,"start");
+ }else if(scenario=="scan-async-failure"){
+   configBegin();auto* server=WebServer::instance;auto csrf=sessionToken(server);
+   server->dispatch("/api/scan",HTTP_POST,"{}",csrf);
+   require(server->status==202,"scan not accepted");
+   auto pending=pollScan(server);require(pending["running"]==true&&pending["ready"]==false,"pending scan misreported");
+   fake::scanCompleteStatus=WIFI_SCAN_FAILED;configLoop();
+   expectScanError(server,"failed");
+ }else if(scenario=="scan-timeout"){
+   configBegin();auto* server=WebServer::instance;auto csrf=sessionToken(server);
+   server->dispatch("/api/scan",HTTP_POST,"{}",csrf);
+   fake::now=20001;configLoop();expectScanError(server,"timed out");
+ }else if(scenario=="scan-empty-success"){
+   configBegin();auto* server=WebServer::instance;auto csrf=sessionToken(server);
+   server->dispatch("/api/scan",HTTP_POST,"{}",csrf);
+   fake::scanCompleteStatus=0;configLoop();auto result=pollScan(server);
+   require(result["ready"]==true&&result["running"]==false&&result["ok"]!=false&&result["networks"].size()==0,"empty successful scan not ready");
+ }else if(scenario=="scan-retry"){
+   configBegin();auto* server=WebServer::instance;auto csrf=sessionToken(server);
+   fake::scanStartStatus=WIFI_SCAN_FAILED;server->dispatch("/api/scan",HTTP_POST,"{}",csrf);
+   require(server->status==503,"first scan should fail");
+   fake::scanStartStatus=WIFI_SCAN_RUNNING;server->dispatch("/api/scan",HTTP_POST,"{}",csrf);
+   require(server->status==202,"retry not accepted");
+   auto pending=pollScan(server);require(pending["running"]==true&&pending["ready"]==false&&pending["ok"]!=false,"old error leaked into retry");
+   server->dispatch("/api/scan",HTTP_POST,"{}",csrf);require(fake::scanCalls==2,"duplicate POST restarted scan");
+   fake::scanCompleteStatus=1;fake::scanSSID="fixture-ap";configLoop();auto result=pollScan(server);
+   require(result["ready"]==true&&result["networks"].size()==1&&result["networks"][0]["ssid"]=="fixture-ap","retry did not return new scan results");
+ }else if(scenario=="scan-stale-results"){
+   configBegin();auto* server=WebServer::instance;auto csrf=sessionToken(server);
+   server->dispatch("/api/scan",HTTP_POST,"{}",csrf);
+   fake::scanCompleteStatus=1;fake::scanSSID="fixture-ap";configLoop();auto result=pollScan(server);
+   require(result["ready"]==true&&result["networks"].size()==1,"first scan did not complete");
+   fake::scanCompleteStatus=WIFI_SCAN_RUNNING;server->dispatch("/api/scan",HTTP_POST,"{}",csrf);
+   auto pending=pollScan(server);require(pending["running"]==true&&pending["ready"]==false&&pending["networks"].size()==0,"new scan exposed prior results");
+   fake::scanCompleteStatus=WIFI_SCAN_FAILED;configLoop();expectScanError(server,"failed");
  }else{require(false,"unknown scenario");}
  std::cout<<"PASS "<<scenario<<'\n';
 }
